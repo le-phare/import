@@ -149,7 +149,12 @@ class CsvLoader implements LoaderInterface
 
             $fileName = (new \SplFileInfo($file))->getFilename();
 
+            $quoteChar = $resource->getQuoteCharacter();
+            $escapeChar = $resource->getEscapeCharacter();
+
             $loaded = 0;
+            $record = '';
+            $inQuotes = false;
             while (!feof($fp)) {
                 $line = fgets($fp);
 
@@ -157,13 +162,27 @@ class CsvLoader implements LoaderInterface
                     break;
                 }
 
-                pg_put_line(
-                    $pg,
-                    ($addLineNumber ? ($connection->quote($fileName).':'.$loaded.$fieldDelimiter) : '').
-                    Encoding::toUTF8(
-                        $line
-                    )
-                );
+                $line = Encoding::toUTF8($line);
+
+                if ($addLineNumber) {
+                    // The prefix goes once per CSV record, not inside a quoted field spanning several lines.
+                    $record .= $line;
+                    $inQuotes = $this->endsInQuotedField($line, $inQuotes, $quoteChar, $escapeChar);
+
+                    if ($inQuotes) {
+                        continue;
+                    }
+
+                    $line = $connection->quote($fileName).':'.$loaded.$fieldDelimiter.$record;
+                    $record = '';
+                }
+
+                pg_put_line($pg, $line);
+                ++$loaded;
+            }
+
+            if ('' !== $record) {
+                pg_put_line($pg, $connection->quote($fileName).':'.$loaded.$fieldDelimiter.$record);
                 ++$loaded;
             }
 
@@ -182,6 +201,22 @@ class CsvLoader implements LoaderInterface
         }
 
         return $loaded;
+    }
+
+    private function endsInQuotedField(string $line, bool $inQuotes, string $quoteChar, string $escapeChar): bool
+    {
+        $length = strlen($line);
+        for ($i = 0; $i < $length; ++$i) {
+            $char = $line[$i];
+
+            if ($inQuotes && $char === $escapeChar && $escapeChar !== $quoteChar) {
+                ++$i;
+            } elseif ($char === $quoteChar) {
+                $inQuotes = !$inQuotes;
+            }
+        }
+
+        return $inQuotes;
     }
 
     private function getFields(ImportResource $resource, array $context, Connection $connection): string
