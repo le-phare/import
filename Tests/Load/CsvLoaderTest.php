@@ -12,6 +12,7 @@ use LePhare\Import\Load\CsvLoader;
 use phpmock\Mock;
 use phpmock\prophecy\PHPProphet;
 use PHPUnit\Framework\TestCase;
+use Prophecy\Argument;
 use Prophecy\PhpUnit\ProphecyTrait;
 use Prophecy\Prophecy\ObjectProphecy;
 
@@ -241,6 +242,49 @@ class CsvLoaderTest extends TestCase
 
             CSV,
         ];
+    }
+
+    public function testPostgreSQLLoadConvertsNonUtf8BytesWithoutDeprecation(): void
+    {
+        // Latin-1 "é" next to an already UTF-8 "é": only the Latin-1 byte must be converted.
+        $this->createCsv("id,name,age\n1,Ren\xe9 Caf\xc3\xa9,30\n");
+
+        $filename = self::TEST_FILEPATH;
+        $platform = new PostgreSQLPlatform();
+        $this->connection->getDatabasePlatform()->willReturn($platform);
+        $this->connection->quote(Argument::type('string'))->will(fn (array $args): string => $platform->quoteStringLiteral($args[0]));
+        $this->connection->quoteIdentifier(Argument::type('string'))->will(fn (array $args): string => $platform->quoteIdentifier($args[0]));
+        $this->connection->getDatabase()->willReturn('test');
+
+        $prophecy = $this->phpmockProphet->prophesize('LePhare\Import\Load');
+        $pgsqlConnection = new \stdClass();
+        $prophecy->pg_connect(Argument::type('string'))->willReturn($pgsqlConnection); // @phpstan-ignore-line
+        $prophecy->pg_query($pgsqlConnection, Argument::type('string'))->willReturn(false); // @phpstan-ignore-line
+        $prophecy->pg_put_line($pgsqlConnection, "id,name,age\n")->shouldBeCalledOnce()->willReturn(true); // @phpstan-ignore-line
+        $prophecy->pg_put_line($pgsqlConnection, "1,Ren\u{e9} Caf\u{e9},30\n")->shouldBeCalledOnce()->willReturn(true); // @phpstan-ignore-line
+        $prophecy->pg_end_copy($pgsqlConnection)->willReturn(true); // @phpstan-ignore-line
+        $prophecy->pg_last_error($pgsqlConnection)->willReturn('0'); // @phpstan-ignore-line
+        $prophecy->pg_close($pgsqlConnection)->willReturn(true); // @phpstan-ignore-line
+        $prophecy->reveal();
+
+        set_error_handler(static function (int $errno, string $errstr, string $errfile, int $errline): bool {
+            if (false === strpos($errfile, 'ForceUTF8')) {
+                return false;
+            }
+
+            throw new \ErrorException($errstr, 0, $errno, $errfile, $errline);
+        }, E_DEPRECATED | E_USER_DEPRECATED);
+
+        try {
+            $loader = new CsvLoader($this->connection->reveal(), $this->credentials);
+            $loadedResourcesCount = $loader->load($this->resource, ['file' => $filename]);
+        } finally {
+            restore_error_handler();
+        }
+
+        $this->phpmockProphet->checkPredictions();
+
+        $this->assertSame(2, $loadedResourcesCount);
     }
 
     protected function setUp(): void
