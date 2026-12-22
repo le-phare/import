@@ -9,6 +9,8 @@ use Symfony\Component\EventDispatcher\EventSubscriberInterface;
 
 class ValidateCSVHeadersSubscriber implements EventSubscriberInterface
 {
+    private const MAX_HEADER_LENGTH = 1048576;
+
     public static function getSubscribedEvents(): array
     {
         return [
@@ -42,8 +44,19 @@ class ValidateCSVHeadersSubscriber implements EventSubscriberInterface
             fseek($fh, 0);
         }
 
-        $headers = fgetcsv($fh, 0, $config['load']['format_options']['field_delimiter'], '"', '');
+        $fieldDelimiter = $config['load']['format_options']['field_delimiter'];
+        $lineDelimiter = $config['load']['format_options']['line_delimiter'];
+
+        // fgetcsv only splits lines on "\n" (handling "\r\n" and line breaks in quoted fields)
+        if (in_array($lineDelimiter, ["\n", "\r\n"], true)) {
+            $headers = fgetcsv($fh, 0, $fieldDelimiter, '"', '');
+        } else {
+            $line = stream_get_line($fh, self::MAX_HEADER_LENGTH, $lineDelimiter);
+            $headers = false === $line ? false : str_getcsv($line, $fieldDelimiter, '"', '');
+        }
         fclose($fh);
+
+        $headers = $headers ?: [];
 
         $expectedHeaders = array_keys($config['load']['fields']);
 
