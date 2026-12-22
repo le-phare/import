@@ -308,6 +308,22 @@ class CsvLoaderTest extends TestCase
             ],
         ];
 
+        yield 'Windows-1252 content converted to UTF-8' => [
+            "id,name,age\n1,\"Caf\xE9\n\x80 \xAB\",30\n",
+            [
+                "'test_csv_loader.csv':0,id,name,age\n",
+                "'test_csv_loader.csv':1,1,\"Café\n€ «\",30\n",
+            ],
+        ];
+
+        yield 'UTF-8 content left as is' => [
+            "id,name,age\n1,\"Été\nça « \\\" »\",30\n",
+            [
+                "'test_csv_loader.csv':0,id,name,age\n",
+                "'test_csv_loader.csv':1,1,\"Été\nça « \\\" »\",30\n",
+            ],
+        ];
+
         yield 'unterminated quote at end of file' => [
             "id,name,age\n1,\"Alice\n2,Bob,40\n",
             [

@@ -162,6 +162,8 @@ class CsvLoader implements LoaderInterface
                     break;
                 }
 
+                $line = Encoding::toUTF8($line);
+
                 if ($addLineNumber) {
                     // The prefix goes once per CSV record, not inside a quoted field spanning several lines.
                     $record .= $line;
@@ -175,12 +177,12 @@ class CsvLoader implements LoaderInterface
                     $record = '';
                 }
 
-                pg_put_line($pg, Encoding::toUTF8($line));
+                pg_put_line($pg, $line);
                 ++$loaded;
             }
 
             if ('' !== $record) {
-                pg_put_line($pg, Encoding::toUTF8($connection->quote($fileName).':'.$loaded.$fieldDelimiter.$record));
+                pg_put_line($pg, $connection->quote($fileName).':'.$loaded.$fieldDelimiter.$record);
                 ++$loaded;
             }
 
