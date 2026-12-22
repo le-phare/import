@@ -12,6 +12,7 @@ use LePhare\Import\Load\CsvLoader;
 use phpmock\Mock;
 use phpmock\prophecy\PHPProphet;
 use PHPUnit\Framework\TestCase;
+use Prophecy\Argument;
 use Prophecy\PhpUnit\ProphecyTrait;
 use Prophecy\Prophecy\ObjectProphecy;
 
@@ -243,13 +244,91 @@ class CsvLoaderTest extends TestCase
         ];
     }
 
+    /**
+     * @dataProvider multilineProvider
+     *
+     * @param list<string> $expectedLines
+     */
+    public function testPostgreSQLLoadPrefixesLineNumberOncePerRecord(string $csvContent, array $expectedLines): void
+    {
+        file_put_contents(self::TEST_FILEPATH, $csvContent);
+        $resource = $this->createResource(true);
+
+        $platform = new PostgreSQLPlatform();
+        $this->connection->getDatabasePlatform()->willReturn($platform);
+        foreach ([self::TEST_FILEPATH, ',', '\n', '"', '\\', '', 'test_csv_loader.csv'] as $value) {
+            $this->connection->quote($value)->willReturn($platform->quoteStringLiteral($value));
+        }
+        foreach (['id', 'name', 'age', 'file_line_no'] as $identifier) {
+            $this->connection->quoteIdentifier($identifier)->willReturn($platform->quoteIdentifier($identifier));
+        }
+        $this->connection->getDatabase()->willReturn('test');
+
+        $prophecy = $this->phpmockProphet->prophesize('LePhare\Import\Load');
+        $pgsqlConnection = new \stdClass();
+        $prophecy->pg_connect(Argument::any())->willReturn($pgsqlConnection); // @phpstan-ignore-line
+        $prophecy->pg_query($pgsqlConnection, Argument::containingString('COPY "import"."users" ("file_line_no","id","name","age")'))->shouldBeCalledOnce()->willReturn(false); // @phpstan-ignore-line
+        $prophecy->pg_query($pgsqlConnection, "SET datestyle = 'ISO, DMY'")->willReturn(false); // @phpstan-ignore-line
+
+        $putLines = [];
+        $prophecy->pg_put_line($pgsqlConnection, Argument::type('string'))->will(function (array $args) use (&$putLines): bool { // @phpstan-ignore-line
+            $putLines[] = $args[1];
+
+            return true;
+        });
+        $prophecy->pg_end_copy($pgsqlConnection)->willReturn(true); // @phpstan-ignore-line
+        $prophecy->pg_last_error($pgsqlConnection)->willReturn(''); // @phpstan-ignore-line
+        $prophecy->pg_close($pgsqlConnection)->willReturn(true); // @phpstan-ignore-line
+        $prophecy->reveal();
+
+        $loader = new CsvLoader($this->connection->reveal(), $this->credentials);
+        $loaded = $loader->load($resource, ['file' => self::TEST_FILEPATH]);
+
+        $this->assertSame($expectedLines, $putLines);
+        $this->assertSame(count($expectedLines), $loaded);
+    }
+
+    public function multilineProvider(): iterable
+    {
+        yield 'line break in a quoted field' => [
+            "id,name,age\n1,\"Alice\nSmith\",30\n2,Bob,40\n",
+            [
+                "'test_csv_loader.csv':0,id,name,age\n",
+                "'test_csv_loader.csv':1,1,\"Alice\nSmith\",30\n",
+                "'test_csv_loader.csv':2,2,Bob,40\n",
+            ],
+        ];
+
+        yield 'doubled and escaped quotes' => [
+            "id,name,age\n1,\"<p class=\"\"a\"\">\n</p>\",30\n2,\"Bob \\\"\nB\\\\\",40\n",
+            [
+                "'test_csv_loader.csv':0,id,name,age\n",
+                "'test_csv_loader.csv':1,1,\"<p class=\"\"a\"\">\n</p>\",30\n",
+                "'test_csv_loader.csv':2,2,\"Bob \\\"\nB\\\\\",40\n",
+            ],
+        ];
+
+        yield 'unterminated quote at end of file' => [
+            "id,name,age\n1,\"Alice\n2,Bob,40\n",
+            [
+                "'test_csv_loader.csv':0,id,name,age\n",
+                "'test_csv_loader.csv':1,1,\"Alice\n2,Bob,40\n",
+            ],
+        ];
+    }
+
     protected function setUp(): void
     {
         parent::setUp();
         $this->connection = $this->prophesize(Connection::class);
         $this->credentials = new Credentials('host', 3306, 'user', 'password');
         $this->phpmockProphet = new PHPProphet();
-        $this->resource = new ImportResource(self::TEST_TABLENAME, [
+        $this->resource = $this->createResource(false);
+    }
+
+    private function createResource(bool $addFileLineNumber): ImportResource
+    {
+        return new ImportResource(self::TEST_TABLENAME, [
             'tablename' => 'import.users',
             'load' => [
                 'format' => 'csv',
@@ -267,7 +346,7 @@ class CsvLoaderTest extends TestCase
                     'with_header' => true,
                     'validate_headers' => true,
                 ],
-                'add_file_line_number' => false,
+                'add_file_line_number' => $addFileLineNumber,
             ],
         ]);
     }
