@@ -162,7 +162,7 @@ class ImportResource
 
     public function getConflictTarget(): ?string
     {
-        return $this->config['copy']['strategy_options']['conflict_target']['sql'] ?: null;
+        return ($this->config['copy']['strategy_options']['conflict_target']['sql'] ?? null) ?: null;
     }
 
     public function isDistinct(): bool
