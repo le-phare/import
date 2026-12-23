@@ -122,7 +122,7 @@ class UpdateStrategy implements StrategyInterface
             $expression = null;
 
             foreach ($resource->getMapping() as $name => $properties) {
-                if (in_array($keyColumn, $properties['property'], true)) {
+                if (in_array($keyColumn, $properties['property'] ?? [], true)) {
                     $expression = $properties['sql'] ?: 'temp.'.$this->connection->quoteIdentifier($name);
 
                     break;
@@ -151,7 +151,7 @@ class UpdateStrategy implements StrategyInterface
                 ?: $properties['sql']
                 ?: 'temp.'.$this->connection->quoteIdentifier($name);
 
-            foreach ($properties['property'] as $property) {
+            foreach ($properties['property'] ?? [] as $property) {
                 if (in_array($property, $keyColumns, true) || !$resource->isUpdateableField($property)) {
                     continue;
                 }
