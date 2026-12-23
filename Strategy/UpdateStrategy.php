@@ -3,11 +3,19 @@
 namespace LePhare\Import\Strategy;
 
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
 use Doctrine\DBAL\Platforms\MySQLPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use LePhare\Import\Exception\ImportException;
 use LePhare\Import\ImportResource;
 
+/**
+ * Updates the rows of the target table that match a row of the import table.
+ * Rows of the import table without a match are ignored: nothing is inserted.
+ *
+ * The rows are matched on the target column(s) listed in the
+ * "conflict_target" option, which must be part of the mapping.
+ */
 class UpdateStrategy implements StrategyInterface
 {
     protected Connection $connection;
@@ -25,131 +33,137 @@ class UpdateStrategy implements StrategyInterface
     public function copy(ImportResource $resource): int
     {
         $platform = $this->connection->getDatabasePlatform();
+        // MariaDB platforms do not extend MySQLPlatform since doctrine/dbal 4
+        $isMysql = $platform instanceof MySQLPlatform || $platform instanceof AbstractMySQLPlatform;
 
-        if ($platform instanceof MySQLPlatform) {
-            $rowCount = $this->mysqlCopy($resource);
-        } elseif ($platform instanceof PostgreSQLPlatform) {
-            $rowCount = $this->postgresqlCopy($resource);
-        } else {
+        if (!$isMysql && !$platform instanceof PostgreSQLPlatform) {
             throw new ImportException('update strategy is not implemented for '.get_class($platform));
         }
 
-        return $rowCount;
-    }
-
-    public function mysqlCopy(ImportResource $resource): int
-    {
         $tablename = $this->connection->quoteIdentifier($resource->getTargetTablename());
         $tempTablename = $this->connection->quoteIdentifier($resource->getTablename());
 
-        $tempIdentifier = $resource->getLoadIdentifier();
-        $destinationIdentifier = $resource->getCopyIdentifier();
-
-        if (null === $tempIdentifier || null === $destinationIdentifier) {
-            throw new ImportException(sprintf('Options update_load_identifier and update_copy_identifier are mandatory for %s strategy', $this->getName()));
-        }
-
-        $setters = [];
-        foreach ($resource->getMapping() as $name => $properties) {
-            foreach ($properties['property'] as $property) {
-                $column = $this->connection->quoteIdentifier($property);
-                $tempColumn = $properties['sql'] ?: $this->connection->quoteIdentifier($name);
-
-                if ($column && $tempColumn) {
-                    if ('NULL' !== strtoupper($tempColumn)) {
-                        $setters[] = "
-                            temp.$column = (SELECT $tempColumn FROM $tempTablename
-                            WHERE $tempTablename.$tempIdentifier = temp.$destinationIdentifier)";
-                    } else {
-                        $setters[] = "
-                            temp.$column = NULL";
-                    }
-                }
-            }
-        }
-
-        $setters = implode(',', $setters);
+        $keyColumns = $this->getKeyColumns($resource);
+        $matchCondition = $this->getMatchCondition($resource, $keyColumns);
+        // PostgreSQL does not accept a table alias on the left side of SET
+        $setters = $this->getSetters($resource, $keyColumns, $isMysql ? 't.' : '');
 
         $joins = $resource->getJoins();
-        $whereClause = 'WHERE temp.'.$destinationIdentifier.' IN (SELECT '.$tempIdentifier.' FROM '.$tempTablename.')';
-        if ($resource->getCopyCondition()) {
-            $whereClause .= ' AND '.$resource->getCopyCondition();
-        }
+        $copyCondition = $resource->getCopyCondition();
 
-        $sql = "UPDATE $tablename temp
-                $joins
-                SET $setters
-                $whereClause";
+        $whereClause = "WHERE {$matchCondition}".($copyCondition ? " AND ({$copyCondition})" : '');
+
+        if ($isMysql) {
+            $sql = "UPDATE {$tablename} t
+                    INNER JOIN {$tempTablename} temp ON {$matchCondition} {$joins}
+                    SET {$setters}".($copyCondition ? " WHERE {$copyCondition}" : '');
+        } else {
+            $sql = "UPDATE {$tablename} t
+                    SET {$setters}
+                    FROM {$tempTablename} temp {$joins}
+                    {$whereClause}";
+        }
 
         $this->connection->beginTransaction();
 
         try {
-            $stmt = $this->connection->executeQuery($sql);
-            $lines = $stmt->rowCount();
+            $rowCount = $this->connection->executeStatement($sql);
+
+            if ($isMysql) {
+                // MySQL only reports the rows whose values have changed,
+                // so we count the rows of the target table that have a match
+                $rowCount = $this->connection->fetchOne(
+                    "SELECT COUNT(*) FROM {$tablename} t
+                    WHERE EXISTS (
+                        SELECT 1 FROM {$tempTablename} temp {$joins}
+                        {$whereClause}
+                    )"
+                );
+            }
+
             $this->connection->commit();
-        } catch (\Exception $exception) {
-            $this->connection->rollback();
-            $lines = 0;
+        } catch (\Throwable $exception) {
+            $this->connection->rollBack();
+
+            throw $exception;
         }
 
-        return $lines;
+        return (int) $rowCount;
     }
 
-    public function postgresqlCopy(ImportResource $resource): int
+    /**
+     * @return string[] the target columns used to match the rows of the import table
+     */
+    private function getKeyColumns(ImportResource $resource): array
     {
-        $tablename = $this->connection->quoteIdentifier($resource->getTargetTablename());
-        $tempTablename = $this->connection->quoteIdentifier($resource->getTablename());
+        $keyColumns = [];
 
-        $tempIdentifier = $resource->getLoadIdentifier();
-        $destinationIdentifier = $resource->getCopyIdentifier();
-
-        if (null === $tempIdentifier || null === $destinationIdentifier) {
-            throw new ImportException(sprintf('Options update_load_identifier and update_copy_identifier are mandatory for %s strategy', $this->getName()));
-        }
-
-        $setters = [];
-        foreach ($resource->getMapping() as $name => $properties) {
-            foreach ($properties['property'] as $property) {
-                $column = $this->connection->quoteIdentifier($property);
-                $tempColumn = $properties['sql'] ?: $this->connection->quoteIdentifier($name);
-
-                if ($column && $tempColumn) {
-                    if ('NULL' !== strtoupper($tempColumn)) {
-                        $setters[] = "
-                            $column = (SELECT $tempColumn FROM $tempTablename
-                            WHERE $tempTablename.$tempIdentifier = $tablename.$destinationIdentifier)";
-                    } else {
-                        $setters[] = "
-                            $column = NULL";
-                    }
-                }
+        if (preg_match('/^\(([^()]+)\)$/', trim((string) $resource->getConflictTarget()), $matches)) {
+            foreach (explode(',', $matches[1]) as $column) {
+                $keyColumns[] = trim($column, " \t\n\r\"`");
             }
         }
 
-        $setters = implode(',', $setters);
-
-        $joins = $resource->getJoins();
-        $whereClause = 'WHERE '.$tablename.'.'.$destinationIdentifier.' IN (SELECT '.$tempIdentifier.' FROM '.$tempTablename.')';
-        if ($resource->getCopyCondition()) {
-            $whereClause .= ' AND '.$resource->getCopyCondition();
+        if ([] === $keyColumns || in_array('', $keyColumns, true)) {
+            throw new ImportException('update strategy requires the conflict_target option to list the target column(s) identifying a row, e.g. "id" or "code, locale"');
         }
 
-        $sql = "UPDATE $tablename
-                SET $setters
-                FROM $tempTablename temp $joins
-                $whereClause";
+        return $keyColumns;
+    }
 
-        $this->connection->beginTransaction();
+    /**
+     * @param string[] $keyColumns
+     */
+    private function getMatchCondition(ImportResource $resource, array $keyColumns): string
+    {
+        $conditions = [];
 
-        try {
-            $stmt = $this->connection->executeQuery($sql);
-            $lines = $stmt->rowCount();
-            $this->connection->commit();
-        } catch (\Exception $exception) {
-            $this->connection->rollback();
-            $lines = 0;
+        foreach ($keyColumns as $keyColumn) {
+            $expression = null;
+
+            foreach ($resource->getMapping() as $name => $properties) {
+                if (in_array($keyColumn, $properties['property'], true)) {
+                    $expression = $properties['sql'] ?: 'temp.'.$this->connection->quoteIdentifier($name);
+
+                    break;
+                }
+            }
+
+            if (null === $expression) {
+                throw new ImportException(sprintf('update strategy: the column "%s" of conflict_target must be mapped', $keyColumn));
+            }
+
+            $conditions[] = 't.'.$this->connection->quoteIdentifier($keyColumn).' = '.$expression;
         }
 
-        return $lines;
+        return implode(' AND ', $conditions);
+    }
+
+    /**
+     * @param string[] $keyColumns
+     */
+    private function getSetters(ImportResource $resource, array $keyColumns, string $prefix): string
+    {
+        $setters = [];
+
+        foreach ($resource->getMapping() as $name => $properties) {
+            $expression = $properties['update_sql']
+                ?: $properties['sql']
+                ?: 'temp.'.$this->connection->quoteIdentifier($name);
+
+            foreach ($properties['property'] as $property) {
+                if (in_array($property, $keyColumns, true) || !$resource->isUpdateableField($property)) {
+                    continue;
+                }
+
+                $setters[] = $prefix.$this->connection->quoteIdentifier($property).' = '.$expression;
+            }
+        }
+
+        if ([] === $setters) {
+            throw new ImportException('update strategy: the mapping has no column to update');
+        }
+
+        return implode(', ', $setters);
     }
 }
