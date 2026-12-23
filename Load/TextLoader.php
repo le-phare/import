@@ -79,7 +79,7 @@ class TextLoader implements LoaderInterface
 
             $loaded = 0;
             do {
-                pg_put_line($pg, Encoding::toUTF8(fgets($fp)));
+                pg_put_line($pg, Encoding::toUTF8((string) fgets($fp)));
                 ++$loaded;
             } while (!feof($fp));
             fclose($fp);
