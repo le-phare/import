@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.4.6](https://github.com/le-phare/import/compare/v2.4.5...v2.4.6) (2026-12-23)
+
+
+### Bug Fixes
+
+* **load:** replace abandoned forceutf8 with the maintained fylax fork ([#50](https://github.com/le-phare/import/issues/50)) ([85d8842](https://github.com/le-phare/import/commit/85d88421892c59e5a9035b012158188ec43b3934))
+
 ## [2.4.5](https://github.com/le-phare/import/compare/v2.4.4...v2.4.5) (2026-11-18)
 
 
