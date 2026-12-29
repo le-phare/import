@@ -54,9 +54,12 @@ class UpdateStrategy implements StrategyInterface
         $whereClause = "WHERE {$matchCondition}".($copyCondition ? " AND ({$copyCondition})" : '');
 
         if ($isMysql) {
+            // The rows are matched in the WHERE clause, as the key may be
+            // computed from a table added by the joins
             $sql = "UPDATE {$tablename} t
-                    INNER JOIN {$tempTablename} temp ON {$matchCondition} {$joins}
-                    SET {$setters}".($copyCondition ? " WHERE {$copyCondition}" : '');
+                    INNER JOIN {$tempTablename} temp ON TRUE {$joins}
+                    SET {$setters}
+                    {$whereClause}";
         } else {
             $sql = "UPDATE {$tablename} t
                     SET {$setters}
@@ -67,12 +70,12 @@ class UpdateStrategy implements StrategyInterface
         $this->connection->beginTransaction();
 
         try {
-            $rowCount = $this->connection->executeStatement($sql);
-
             if ($isMysql) {
-                // MySQL only reports the rows whose values have changed,
-                // so we count the rows of the target table that have a match
-                $rowCount = $this->connection->fetchOne(
+                // MySQL only reports the rows whose values have changed, so we
+                // count the rows of the target table that have a match. This is
+                // done before the update, as copy_condition may depend on the
+                // updated columns.
+                $matchedRowCount = $this->connection->fetchOne(
                     "SELECT COUNT(*) FROM {$tablename} t
                     WHERE EXISTS (
                         SELECT 1 FROM {$tempTablename} temp {$joins}
@@ -81,14 +84,19 @@ class UpdateStrategy implements StrategyInterface
                 );
             }
 
+            $updatedRowCount = $this->connection->executeStatement($sql);
+
             $this->connection->commit();
         } catch (\Throwable $exception) {
-            $this->connection->rollBack();
+            // A failed commit may have already closed the transaction
+            if ($this->connection->isTransactionActive()) {
+                $this->connection->rollBack();
+            }
 
             throw $exception;
         }
 
-        return (int) $rowCount;
+        return (int) ($matchedRowCount ?? $updatedRowCount);
     }
 
     /**
@@ -156,6 +164,10 @@ class UpdateStrategy implements StrategyInterface
                     continue;
                 }
 
+                if ($properties['update_sql']) {
+                    $this->assertUpdateSqlIsSupported($property, $properties['update_sql']);
+                }
+
                 $setters[] = $prefix.$this->connection->quoteIdentifier($property).' = '.$expression;
             }
         }
@@ -165,5 +177,17 @@ class UpdateStrategy implements StrategyInterface
         }
 
         return implode(', ', $setters);
+    }
+
+    /**
+     * "excluded.column" and "VALUES(column)" only make sense in the upsert of
+     * the insert_or_update strategy. In an UPDATE, PostgreSQL rejects the former
+     * but MySQL evaluates the latter to NULL, which would silently erase data.
+     */
+    private function assertUpdateSqlIsSupported(string $property, string $updateSql): void
+    {
+        if (preg_match('/\bexcluded["`]?\s*\.|\bvalues\s*\(/i', $updateSql)) {
+            throw new ImportException(sprintf('update strategy: the update_sql of the column "%s" cannot use "excluded." or "VALUES()", use "temp." to reference the import table', $property));
+        }
     }
 }

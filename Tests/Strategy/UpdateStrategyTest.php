@@ -223,16 +223,18 @@ class UpdateStrategyTest extends TestCase
     public function provideMysqlCases(): iterable
     {
         yield 'example of the documentation' => [
-            'UPDATE `article` t INNER JOIN `import`.`article` temp ON t.`id` = temp.`reference`'
-            .' SET t.`name` = temp.`name`, t.`description` = temp.`description`',
+            'UPDATE `article` t INNER JOIN `import`.`article` temp ON TRUE'
+            .' SET t.`name` = temp.`name`, t.`description` = temp.`description`'
+            .' WHERE t.`id` = temp.`reference`',
             'SELECT COUNT(*) FROM `article` t WHERE EXISTS ('
             .' SELECT 1 FROM `import`.`article` temp WHERE t.`id` = temp.`reference` )',
             ['reference' => 'id', 'name' => 'name', 'description' => 'description'],
         ];
 
         yield 'composite key with backticks' => [
-            'UPDATE `article` t INNER JOIN `import`.`article` temp ON t.`code` = temp.`reference` AND t.`locale` = temp.`lang`'
-            .' SET t.`name` = temp.`name`',
+            'UPDATE `article` t INNER JOIN `import`.`article` temp ON TRUE'
+            .' SET t.`name` = temp.`name`'
+            .' WHERE t.`code` = temp.`reference` AND t.`locale` = temp.`lang`',
             'SELECT COUNT(*) FROM `article` t WHERE EXISTS ('
             .' SELECT 1 FROM `import`.`article` temp WHERE t.`code` = temp.`reference` AND t.`locale` = temp.`lang` )',
             ['reference' => 'code', 'lang' => 'locale', 'name' => 'name'],
@@ -240,9 +242,9 @@ class UpdateStrategyTest extends TestCase
         ];
 
         yield 'copy_condition' => [
-            'UPDATE `article` t INNER JOIN `import`.`article` temp ON t.`id` = temp.`reference`'
+            'UPDATE `article` t INNER JOIN `import`.`article` temp ON TRUE'
             .' SET t.`name` = temp.`name`'
-            .' WHERE temp.name IS NOT NULL OR t.locked = 0',
+            .' WHERE t.`id` = temp.`reference` AND (temp.name IS NOT NULL OR t.locked = 0)',
             'SELECT COUNT(*) FROM `article` t WHERE EXISTS ('
             .' SELECT 1 FROM `import`.`article` temp WHERE t.`id` = temp.`reference` AND (temp.name IS NOT NULL OR t.locked = 0) )',
             ['reference' => 'id', 'name' => 'name'],
@@ -250,9 +252,9 @@ class UpdateStrategyTest extends TestCase
         ];
 
         yield 'joins and copy_condition' => [
-            'UPDATE `article` t INNER JOIN `import`.`article` temp ON t.`id` = temp.`reference` LEFT JOIN brand b ON b.code = temp.brand'
+            'UPDATE `article` t INNER JOIN `import`.`article` temp ON TRUE LEFT JOIN brand b ON b.code = temp.brand'
             .' SET t.`brand_id` = b.id'
-            .' WHERE b.id IS NOT NULL',
+            .' WHERE t.`id` = temp.`reference` AND (b.id IS NOT NULL)',
             'SELECT COUNT(*) FROM `article` t WHERE EXISTS ('
             .' SELECT 1 FROM `import`.`article` temp LEFT JOIN brand b ON b.code = temp.brand'
             .' WHERE t.`id` = temp.`reference` AND (b.id IS NOT NULL) )',
@@ -260,9 +262,20 @@ class UpdateStrategyTest extends TestCase
             ['joins' => 'LEFT JOIN brand b ON b.code = temp.brand', 'copy_condition' => 'b.id IS NOT NULL'],
         ];
 
+        yield 'key computed from a joined table' => [
+            'UPDATE `article` t INNER JOIN `import`.`article` temp ON TRUE INNER JOIN product p ON p.code = temp.code'
+            .' SET t.`name` = temp.`name`'
+            .' WHERE t.`id` = p.id',
+            'SELECT COUNT(*) FROM `article` t WHERE EXISTS ('
+            .' SELECT 1 FROM `import`.`article` temp INNER JOIN product p ON p.code = temp.code WHERE t.`id` = p.id )',
+            ['code' => ['property' => 'id', 'sql' => 'p.id'], 'name' => 'name'],
+            ['joins' => 'INNER JOIN product p ON p.code = temp.code'],
+        ];
+
         yield 'sql, update_sql, several properties and non_updateable_fields' => [
-            'UPDATE `article` t INNER JOIN `import`.`article` temp ON t.`id` = lower(temp.reference)'
-            .' SET t.`name` = upper(temp.name), t.`updated_at` = NOW(), t.`updated_by` = temp.`author`',
+            'UPDATE `article` t INNER JOIN `import`.`article` temp ON TRUE'
+            .' SET t.`name` = upper(temp.name), t.`updated_at` = NOW(), t.`updated_by` = temp.`author`'
+            .' WHERE t.`id` = lower(temp.reference)',
             'SELECT COUNT(*) FROM `article` t WHERE EXISTS ('
             .' SELECT 1 FROM `import`.`article` temp WHERE t.`id` = lower(temp.reference) )',
             [
@@ -287,7 +300,7 @@ class UpdateStrategyTest extends TestCase
             ->method('executeStatement')
             ->with($this->callback(function (string $sql): bool {
                 $this->assertSame(
-                    'UPDATE `article` t INNER JOIN `import`.`article` temp ON t.`id` = temp.`reference` SET t.`name` = temp.`name`',
+                    'UPDATE `article` t INNER JOIN `import`.`article` temp ON TRUE SET t.`name` = temp.`name` WHERE t.`id` = temp.`reference`',
                     $this->normalize($sql)
                 );
 
@@ -354,7 +367,7 @@ class UpdateStrategyTest extends TestCase
     {
         yield 'PostgreSQL' => [new PostgreSQLPlatform(), ['beginTransaction', 'executeStatement', 'commit']];
 
-        yield 'MySQL' => [new MySQLPlatform(), ['beginTransaction', 'executeStatement', 'fetchOne', 'commit']];
+        yield 'MySQL' => [new MySQLPlatform(), ['beginTransaction', 'fetchOne', 'executeStatement', 'commit']];
     }
 
     /**
@@ -366,6 +379,7 @@ class UpdateStrategyTest extends TestCase
 
         $connection = $this->createConnection($platform);
         $connection->expects($this->once())->method('beginTransaction');
+        $connection->method('isTransactionActive')->willReturn(true);
         $connection->expects($this->once())->method('rollBack');
         $connection->expects('commit' === $failingMethod ? $this->once() : $this->never())->method('commit');
         $connection->method('executeStatement')->willReturn(1);
@@ -391,9 +405,25 @@ class UpdateStrategyTest extends TestCase
         yield 'MySQL row count' => [new MySQLPlatform(), 'fetchOne'];
     }
 
+    public function testCommitErrorIsNotHiddenWhenTheTransactionIsAlreadyClosed(): void
+    {
+        $exception = new \RuntimeException('foreign key violation');
+
+        $connection = $this->createConnection(new PostgreSQLPlatform());
+        $connection->method('executeStatement')->willReturn(1);
+        $connection->method('commit')->willThrowException($exception);
+        $connection->method('isTransactionActive')->willReturn(false);
+        $connection->expects($this->never())->method('rollBack');
+
+        $this->expectExceptionObject($exception);
+
+        (new UpdateStrategy($connection))->copy($this->createResource());
+    }
+
     public function testPhpErrorsAreRolledBackAndRethrown(): void
     {
         $connection = $this->createConnection(new PostgreSQLPlatform());
+        $connection->method('isTransactionActive')->willReturn(true);
         $connection->expects($this->once())->method('rollBack');
         $connection->method('executeStatement')->willThrowException(new \TypeError('not an exception'));
 
@@ -473,6 +503,21 @@ class UpdateStrategyTest extends TestCase
             'the mapping has no column to update',
             ['reference' => 'id', 'name' => ['sql' => 'upper(temp.name)']],
         ];
+
+        $upsertSyntaxes = [
+            'excluded.name',
+            'COALESCE(EXCLUDED."name", t.name)',
+            '"excluded"."name"',
+            'VALUES(name)',
+            'COALESCE(values (`name`), t.name)',
+        ];
+
+        foreach ($upsertSyntaxes as $updateSql) {
+            yield 'update_sql written for insert_or_update: '.$updateSql => [
+                'the update_sql of the column "name" cannot use "excluded." or "VALUES()"',
+                ['reference' => 'id', 'name' => ['property' => 'name', 'update_sql' => $updateSql]],
+            ];
+        }
     }
 
     public function testUnsupportedPlatformIsRejected(): void
